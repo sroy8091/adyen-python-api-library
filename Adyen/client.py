@@ -15,6 +15,7 @@ from .exceptions import (
     AdyenEndpointInvalidFormat)
 from . import settings
 import re
+from urllib.parse import urlparse, urlunparse
 
 
 class AdyenResult(object):
@@ -128,29 +129,114 @@ class AdyenClient(object):
         self.api_balance_platform_version = api_balance_platform_version
         self.api_disputes_version = api_disputes_version
 
+    def _get_default_endpoint_config(self):
+        """
+        Returns the default configuration for Adyen endpoint transformations.
+        This covers 95% of cases with the standard Adyen pattern.
+        """
+        return {
+            'requires_prefix': True,
+            'path_preserved': True
+        }
+
+    def _get_endpoint_configuration(self):
+        """
+        Returns endpoint transformation configuration for Adyen API domains.
+        Only special cases need explicit configuration - most domains use smart defaults.
+        """
+        return {
+            # Special cases that don't follow the standard pattern
+            'test.adyen.com': {
+                'live_domain': 'live.adyen.com',
+                'requires_prefix': False,
+                'path_preserved': True
+            },
+            # Checkout endpoints need special path handling
+            'checkout-test.adyen.com': {
+                'live_domain': '{prefix}-checkout-live.adyenpayments.com',
+                'requires_prefix': True,
+                'path_preserved': True,
+                'path_adjustments': {
+                    # For paths that don't start with /checkout/, add it
+                    'default_path_prefix': '/checkout'
+                }
+            }
+        }
+
+    def _generate_default_live_domain(self, test_domain):
+        """
+        Generates the live domain using Adyen's standard pattern.
+        Converts: 'service-test.adyen.com' -> '{prefix}-service-live.adyenpayments.com'
+        """
+        if not test_domain.endswith('-test.adyen.com'):
+            # Fallback for non-standard domains
+            return test_domain.replace('-test', '-live')
+        
+        # Extract the service name (everything before '-test.adyen.com')
+        service_name = test_domain.replace('-test.adyen.com', '')
+        
+        # Generate the live domain with standard Adyen pattern
+        return f'{{prefix}}-{service_name}-live.adyenpayments.com'
+
     def _determine_api_url(self, platform, endpoint):
+        """
+        Determines the correct API URL based on platform and endpoint.
+        Uses URL parsing for robust and extensible endpoint transformation.
+        """
         if platform == "test":
             # Replace live with test in base url is configured with live url by default
             return endpoint.replace("-live", "-test")
 
-        if "pal-" in endpoint:
+        # Parse the URL to extract components
+        parsed_url = urlparse(endpoint)
+        hostname = parsed_url.hostname
+        
+        # Get endpoint configuration
+        endpoint_config = self._get_endpoint_configuration()
+        
+        # Check if we have a specific configuration for this domain
+        if hostname in endpoint_config:
+            config = endpoint_config[hostname]
+        else:
+            # Use smart defaults for unknown domains
+            config = self._get_default_endpoint_config()
+            # Generate the live domain using Adyen's standard pattern
+            config['live_domain'] = self._generate_default_live_domain(hostname)
+        
+        # Check if prefix is required
+        if config['requires_prefix']:
             if self.live_endpoint_prefix is None:
                 error_string = "Please set your live suffix. You can set it by running " \
                                "adyen.client.live_endpoint_prefix = 'Your live suffix'"
                 raise AdyenEndpointInvalidFormat(error_string)
-            endpoint = endpoint.replace("https://pal-test.adyen.com/pal/servlet/",
-                                        "https://" + self.live_endpoint_prefix + "-pal-live.adyenpayments.com/pal/servlet/")
-        elif "checkout-" in endpoint:
-            if self.live_endpoint_prefix is None:
-                error_string = "Please set your live suffix. You can set it by running " \
-                               "adyen.client.live_endpoint_prefix = 'Your live suffix'"
-                raise AdyenEndpointInvalidFormat(error_string)
-            endpoint = endpoint.replace("https://checkout-test.adyen.com/",
-                                        "https://" + self.live_endpoint_prefix + "-checkout-live.adyenpayments.com/checkout/")
-
-        endpoint = endpoint.replace("-test", "-live")
-
-        return endpoint
+            
+            # Build live domain with prefix
+            live_domain = config['live_domain'].format(prefix=self.live_endpoint_prefix)
+        else:
+            # Use domain without prefix
+            live_domain = config['live_domain']
+        
+        # Handle path adjustments for checkout endpoints
+        path = parsed_url.path
+        if 'path_adjustments' in config:
+            adjustments = config['path_adjustments']
+            if 'default_path_prefix' in adjustments:
+                default_prefix = adjustments['default_path_prefix']
+                # Only add the prefix if the path doesn't already start with it
+                if not path.startswith(default_prefix + '/') and path != default_prefix:
+                    path = default_prefix + path
+        
+        # Reconstruct the URL with the live domain
+        live_url = urlunparse((
+            parsed_url.scheme,  # https
+            live_domain,        # new domain
+            path,              # path (potentially adjusted)
+            parsed_url.params, # params
+            parsed_url.query,  # query
+            parsed_url.fragment # fragment
+        ))
+        
+        return live_url
 
     def _review_payout_username(self, **kwargs):
         if 'username' in kwargs:
